@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 # IndicDLP Live Layout Studio
 
@@ -52,8 +52,8 @@ weighted boxes fusion, multilingual user interface, Streamlit.
 
 ### 1.1 Problem statement
 
-Given a page image *I*, **layout parsing** produces a set of regions *R = {(bᵢ, cᵢ, sᵢ)}*, where *bᵢ = (x₁, y₁, x₂, y₂)* is
-an axis-aligned bounding box, *cᵢ* is a class from a fixed label set (here 42 classes) and *sᵢ ∈ [0, 1]* is a
+Given a page image *I*, **layout parsing** produces a set of regions *R = {(báµ¢, cáµ¢, sáµ¢)}*, where *báµ¢ = (xâ‚, yâ‚, xâ‚‚, yâ‚‚)* is
+an axis-aligned bounding box, *cáµ¢* is a class from a fixed label set (here 42 classes) and *sáµ¢ âˆˆ [0, 1]* is a
 confidence score. The output is the structural skeleton on which later stages (OCR, reading-order recovery, table
 and figure extraction, accessibility tagging, search indexing) depend.
 
@@ -146,23 +146,6 @@ pie showData title Domain share of IndicDLP pages (%)
     "Forms" : 5.6
     "Notices" : 5.4
 ```
-
-### 3.1 The 42 region classes
-
-For display, the app groups the classes into eight colour families so that related regions are visually related.
-
-| Family | Classes |
-|---|---|
-| Headlines | headline, sub-headline, subsub-headline |
-| Titles | chapter-title, section-title, sub-section-title, subsub-section-title |
-| Body text | paragraph, quote, sidebar, author, reference, footnote |
-| Lists | ordered-list, sub-ordered-list, subsub-ordered-list, unordered-list, sub-unordered-list, subsub-unordered-list |
-| Figures and tables | figure, figure-caption, table, table-caption, formula, table-of-contents, index |
-| Page furniture | header, footer, page-number, folio, flag, dateline, jumpline |
-| Exam parts | first-level-question, second-level-question, third-level-question, options, answer |
-| Other | advertisement, contact-info, placeholder-text, website-link |
-
----
 
 ## 4. System design
 
@@ -305,7 +288,7 @@ confidence threshold, NMS IoU and inference size. Their results are converted to
 
 Small or faint regions (page numbers, folios, captions, datelines) are easily missed at a single resolution. When
 the boost is enabled, each YOLO-type model is run twice: at the chosen size *S* (default 1024 px, the size used in
-training) and at a second size *S₂* (1280 px, or 1024 px if *S* is already 1280). The two prediction sets are fused as
+training) and at a second size *Sâ‚‚* (1280 px, or 1024 px if *S* is already 1280). The two prediction sets are fused as
 described below.
 
 ### 5.4 Weighted Boxes Fusion
@@ -315,8 +298,8 @@ clustered when their IoU exceeds a threshold (0.60 for scales, 0.55 for models).
 confidence-weighted average of the cluster:
 
 ```
-x_fused = ( Σᵢ sᵢ · xᵢ ) / ( Σᵢ sᵢ )        (same for y₁, x₂, y₂)
-s_fused = max over the cluster of sᵢ         (conf_type = "max")
+x_fused = ( Î£áµ¢ sáµ¢ Â· xáµ¢ ) / ( Î£áµ¢ sáµ¢ )        (same for yâ‚, xâ‚‚, yâ‚‚)
+s_fused = max over the cluster of sáµ¢         (conf_type = "max")
 ```
 
 Predictions below the user's confidence threshold are dropped before fusion (`skip_box_thr`). Compared with NMS, this
@@ -488,183 +471,176 @@ and comparing the result tabs.
 
 ## 8. Installation and usage
 
-### Guide for evaluators
+This guide sets up the Streamlit application on Windows or macOS. You need Python, Git, internet access, and a Gemini API key for OCR. Layout detection works without a Gemini key; OCR and Label Studio JSON generation need at least one configured key. The app supports seven keys with round-robin use and failover.
 
-This section is the fastest route to a working demo.
+### Step 1: Install prerequisites
 
-1. **What to expect.** A web app that detects layout regions on a document page with two models, fuses
-   their outputs, and shows labels in 12 languages. It runs in a browser at `http://localhost:8501`.
-2. **Minimum setup (about 10 minutes plus downloads).** Follow the Quick start below. Only YOLOv10x and
-   DocLayout-YOLO are needed; they run on a normal laptop, with or without a GPU.
-3. **Weights.** About 225 MB for the two YOLO models. The app downloads them with one click on first launch.
-4. **Try it.** Choose *Sample gallery*, pick a page, press *Scan & detect*, then switch the *Region names* language.
-5. **If something fails,** see [Troubleshooting](#step-10-troubleshooting).
+- Install **Git** from <https://git-scm.com/downloads>.
+- Install **Python 3.10 or newer** from <https://www.python.org/downloads/>. On Windows, select **Add Python to PATH**. Python 3.11 or 3.12 is recommended for the broadest ML package support.
+- Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey).
+- Allow at least 3 GB of free disk space for the environment and model weights. An NVIDIA GPU can accelerate inference on Windows/Linux; macOS and CPU-only machines are supported but slower.
 
-### Quick start (YOLOv10x and DocLayout-YOLO)
+Confirm Python and Git are available:
 
-```powershell
-git clone <repository-url>
-cd <project-folder>
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # CPU only: pip install torch torchvision
-pip install -r requirements.txt
-python -m streamlit run app.py        # then open http://localhost:8501 and click "Download weights"
-```
-
-The detailed Windows setup steps follow.
-
-### Step 1: What you need
-
-- **Git** ([download](https://git-scm.com/downloads))
-- **Python 3.10 or newer** ([download](https://www.python.org/downloads/)), tested on 3.14.
-  When installing on Windows, tick **"Add python.exe to PATH"**.
-- About **2 GB of free disk space** (PyTorch is the biggest part)
-- An **NVIDIA GPU is recommended** but not required. Without one the app runs on the CPU, just more slowly.
-- Internet access for the install and the first weight download
-
-Check that everything is installed:
-
-```powershell
+```text
 git --version
 python --version
 ```
 
+On macOS, use `python3` in place of `python` if needed.
+
 ### Step 2: Clone the repository
 
-```powershell
-git clone <repository-url>
-cd <project-folder>
+```bash
+git clone https://github.com/Matrix4576/IndicDLP-Live-Layout-Studio.git
+cd IndicDLP-Live-Layout-Studio
 ```
 
-> Replace `<repository-url>` with the address of this repository and `<project-folder>` with the folder name that
-> `git clone` creates.
+Run all remaining commands from the project directory.
 
-All the following commands are run **from inside this project folder**.
-
-### Step 3: Create a virtual environment
-
-A virtual environment keeps this project's packages separate from the rest of your system.
+### Step 3: Create and activate a virtual environment
 
 **Windows (PowerShell):**
 
 ```powershell
-python -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-If PowerShell blocks the activation script, run this once and try again:
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
+If PowerShell blocks activation, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate again. Alternatively, use Command Prompt with `.venv\Scripts\activate.bat`.
 
-You should now see `(.venv)` at the start of your terminal prompt. Do the remaining steps in this same terminal.
+**macOS (Terminal):**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+You should see `(.venv)` in the prompt. Keep this terminal open and use it for installation and launch.
 
 ### Step 4: Install PyTorch
 
-Install PyTorch **first**, because the right build depends on your hardware. Pick **one** line:
+PyTorch is installed separately because the right build depends on the computer. For a standard CPU install (recommended for macOS and CPU-only Windows):
 
-```powershell
-# NVIDIA GPU (CUDA 12.8)
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-
-# CPU only
-pip install torch torchvision
+```bash
+python -m pip install --upgrade pip
+python -m pip install torch torchvision
 ```
 
-For other CUDA versions, use the selector on <https://pytorch.org/get-started/locally/>.
-
-### Step 5: Install the other requirements
+For an NVIDIA GPU, use the matching command from the [official PyTorch install selector](https://pytorch.org/get-started/locally/). For example, CUDA 12.8:
 
 ```powershell
-pip install -r requirements.txt
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 ```
 
-This installs Streamlit, Ultralytics (YOLOv10), DocLayout-YOLO, ensemble-boxes, Pillow, NumPy and OpenCV.
+### Step 5: Install project dependencies
 
-### Step 6: Get the model weights
+```bash
+python -m pip install -r requirements.txt
+```
 
-The weight files live in the `weights/` folder. They are large, so they are **not** stored in the git repository.
+This installs Streamlit, Ultralytics, DocLayout-YOLO, Gemini's client library, image processing, and fusion dependencies into `.venv`.
 
-| File | Model | Size |
-|---|---|---|
+### Step 6: Configure Gemini API keys
+
+Copy `.env.example` to `.env`, then replace at least `YOUR_GEMINI_API_KEY_1` with a key from Google AI Studio. Add up to seven distinct keys. Keep `.env` private; it is ignored by Git and must never be committed or shared.
+
+**Windows (PowerShell):**
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+**macOS:**
+
+```bash
+cp .env.example .env
+open -e .env
+```
+
+The template has these entries:
+
+```dotenv
+GOOGLE_GEMINI_API_KEY_ONE=YOUR_GEMINI_API_KEY_1
+GOOGLE_GEMINI_API_KEY_TWO=
+GOOGLE_GEMINI_API_KEY_THREE=
+GOOGLE_GEMINI_API_KEY_FOUR=
+GOOGLE_GEMINI_API_KEY_FIVE=
+GOOGLE_GEMINI_API_KEY_SIX=
+GOOGLE_GEMINI_API_KEY_SEVEN=
+```
+
+Replace each placeholder for which you have a key; leave unused lines blank or remove them. Do not paste API keys into source code or README files. The app checks configured keys at startup and shows their status in the **Gemini API key event log** without displaying the secret values.
+
+The OCR model defaults to **Gemini 3.1 Flash-Lite** (`gemini-3.1-flash-lite`). Choose **Gemini 3.8 Flash** (`gemini-3.8-flash`) from the persistent sidebar selector when desired. These are the two supported OCR choices. See the official [Gemini 3.1 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite) and [Gemini 3.8 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash) model references.
+
+### Step 7: Download layout model weights
+
+The checkpoints are not included in Git. Launching the app presents download buttons in the sidebar for missing weights, or download them manually:
+
+| File | Detector | Approx. size |
+|---|---|---:|
 | `md2_PT_indicdlp_FT.pt` | YOLOv10x | 64 MB |
 | `doclayout_yolo_indicdlp.pt` | DocLayout-YOLO | 161 MB |
 
-**Easiest way:** skip this step. When you start the app (step 7), any missing model shows a
-**⬇ Download weights** button in the sidebar.
-
-**Manual download:**
+**Windows (PowerShell):**
 
 ```powershell
-mkdir weights
-curl -L -C - -o weights/md2_PT_indicdlp_FT.pt "https://zenodo.org/records/15881917/files/md2_PT_indicdlp_FT.pt?download=1"
-curl -L -C - -o weights/doclayout_yolo_indicdlp.pt "https://zenodo.org/records/15881917/files/doclayout_yolo_indicdlp.pt?download=1"
+New-Item -ItemType Directory -Force weights
+curl.exe -L -C - -o weights/md2_PT_indicdlp_FT.pt "https://zenodo.org/records/15881917/files/md2_PT_indicdlp_FT.pt?download=1"
+curl.exe -L -C - -o weights/doclayout_yolo_indicdlp.pt "https://zenodo.org/records/15881917/files/doclayout_yolo_indicdlp.pt?download=1"
 ```
 
-On Windows PowerShell, use `curl.exe` instead of `curl`, and `New-Item -ItemType Directory -Force weights` instead of `mkdir weights`.
+**macOS:**
 
-`-C -` resumes an interrupted download. Zenodo can be slow, so be patient. The app ignores partly downloaded files,
-so an unfinished download will not crash it.
+```bash
+mkdir -p weights
+curl -L -C - -o weights/md2_PT_indicdlp_FT.pt 'https://zenodo.org/records/15881917/files/md2_PT_indicdlp_FT.pt?download=1'
+curl -L -C - -o weights/doclayout_yolo_indicdlp.pt 'https://zenodo.org/records/15881917/files/doclayout_yolo_indicdlp.pt?download=1'
+```
 
-### Step 7: Run the app
+The in-app download buttons are usually easiest. Interrupted manual downloads can be resumed with `-C -`.
 
-```powershell
+### Step 8: Start the app
+
+```bash
 python -m streamlit run app.py
 ```
 
-The app opens at **http://localhost:8501**. If your browser does not open by itself, paste that address into it.
-To stop the app, press `Ctrl + C` in the terminal.
+Open <http://localhost:8501>. To stop the server, press `Ctrl+C` in the terminal. Later, reopen a terminal in this folder, activate `.venv` using the command in Step 3, and run this command again.
 
-**To start it again later:** open a terminal in the project folder, activate the environment again
-(step 3, the `Activate` / `source` line only), then run the command above.
+### Step 9: Use the studio
 
-### Step 8: Using the app
+1. Choose **Upload** to use a page image or **Sample gallery** to select an included example.
+2. Choose layout detectors and settings in the sidebar, then press **Scan & detect**.
+3. Review the animated detections, comparison table, class chart, and annotated page. Download PNG or JSON outputs as needed.
+4. Change **Region names** in the sidebar to display labels in one of the 12 supported languages.
+5. In the page's OCR panel, run Gemini OCR for a region or use batch OCR. The sidebar's **OCR model** remains selectable across reruns.
+6. Use **Process all files and prepare ZIP** in the file manager for background processing of uploaded pages.
 
-1. Choose **Upload** (your own page image) or **Sample gallery** (pages that ship with the project).
-2. Click **🚀 Scan & detect**.
-3. Watch the scan, then each model's regions appear one by one with a live feed, stats and a progress bar.
-4. Scroll to **Results** for the comparison table, the per-class chart and the annotated page. Use the model tabs,
-   and the **Download** buttons for a PNG or JSON export. Hover over a box to see its label and confidence.
-5. Change the language in the sidebar (**Region names**) to see the labels in Hindi, Bengali, Tamil and so on.
-   This updates the results instantly without re-running the models.
-
-### Step 9: Sidebar settings
-
-| Setting | What it does | Default |
-|---|---|---|
-| Model toggles | Choose which models run | YOLOv10x and DocLayout-YOLO on |
-| Language | Language of region names | English |
-| Multi-scale boost | Runs each model at two sizes and merges the boxes, so small or faint regions are found more often (slower) | On |
-| Ensemble fusion | Merges all enabled models into one extra result | On |
-| Confidence threshold | Minimum score for a box. Lower finds more regions but adds false boxes | 0.25 |
-| NMS IoU | Controls removal of overlapping duplicate boxes | 0.70 |
-| Inference size | Image size the model sees. 1024 is what the models were trained at | 1024 |
-| Reveal speed | How fast boxes appear in the animation | Normal |
-| Reset to defaults | Restores the values above | - |
+The Label Studio task export's `data.image` points to the corresponding filename in the Hugging Face `Matrix44/batch_03` dataset.
 
 ### Step 10: Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| `python` or `git` is not recognised | Install it, then open a **new** terminal. On Windows, tick "Add to PATH" in the Python installer. |
-| PowerShell blocks `Activate.ps1` | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate again. |
-| `No module named ...` (for example `doclayout_yolo`, `huggingface_hub`, `ensemble_boxes`) | The environment is not active, or step 5 did not finish. Activate `.venv` and run `pip install -r requirements.txt` again. |
-| "Weights not downloaded" / "Weights incomplete" | Finish step 6, or use the **⬇ Download weights** button in the sidebar. |
-| The first scan takes about 15 seconds | Normal: the GPU warms up once. Later scans are fast. |
-| Scans are slow | Turn off *Multi-scale boost*, or switch off one model. |
-| No GPU found | The app falls back to the CPU automatically. The sidebar shows the device in use. |
-| Port 8501 already in use | `python -m streamlit run app.py --server.port 8502` |
-| Indic labels show as empty squares | Your system needs an Indic-capable font (Windows has *Nirmala UI* built in). |
+| `python` or `git` is not recognized | Install it, reopen the terminal, and check PATH. On macOS, try `python3`. |
+| Activation is blocked in PowerShell | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, then activate again. |
+| `No module named ...` | Activate `.venv` and rerun `python -m pip install -r requirements.txt`. |
+| Gemini reports a missing key | Check `.env` names and values, then restart Streamlit. At least one key is needed for OCR only. |
+| Gemini key check reports quota or invalid key | Confirm the key is enabled for Gemini API in AI Studio; add another distinct key if available. |
+| Weights are missing or incomplete | Click the relevant sidebar download button or repeat Step 7. |
+| Inference is slow | Turn off multi-scale boost or disable one detector; CPU inference is slower than GPU. |
+| Port 8501 is busy | Run `python -m streamlit run app.py --server.port 8502`. |
+| Indic text appears as squares | Install/use an Indic-capable system font. |
 
 ### Setup summary for each model
 
 | Model | Needs | Windows support | Checkpoint |
 |---|---|---|---|
-| YOLOv10x | `ultralytics` + PyTorch | GPU or CPU | `md2_PT_indicdlp_FT.pt` |
-| DocLayout-YOLO | `doclayout-yolo` + PyTorch | GPU or CPU | `doclayout_yolo_indicdlp.pt` |
-
-Both models share one Windows environment.
-
----
+| YOLOv10x | PyTorch + Ultralytics | Yes | `md2_PT_indicdlp_FT.pt` |
+| DocLayout-YOLO | PyTorch + DocLayout-YOLO package | Yes | `doclayout_yolo_indicdlp.pt` |
 
 ## 9. Limitations and future work
 
@@ -722,3 +698,5 @@ Both models share one Windows environment.
    CVPR 2024.
 4. R. Solovyev, W. Wang, T. Gabruseva. *Weighted Boxes Fusion: Ensembling boxes from different object detection
    models.* Image and Vision Computing, 2021.
+
+

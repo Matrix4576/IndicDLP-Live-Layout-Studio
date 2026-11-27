@@ -1,19 +1,18 @@
-﻿# IndicDLP Live Layout Studio (app.py)
-# Python 3.10 or newer. CPU-only machines work too, just slower.
+# IndicDLP Live Layout Studio application dependencies
+# Python 3.10+; install in an activated virtual environment.
+streamlit>=1.57
+ultralytics>=8.3
+doclayout-yolo>=0.0.4
+ensemble-boxes>=1.0.9
+huggingface_hub>=0.24
+Pillow>=10
+numpy>=1.26
+opencv-contrib-python>=4.10
+google-genai>=1.0
+python-dotenv>=1.0
 
-streamlit>=1.57          # tested with 1.64.0
-ultralytics>=8.3         # YOLOv10x weights (tested with 8.4.178)
-doclayout-yolo>=0.0.4    # DocLayout-YOLO weights
-ensemble-boxes>=1.0.9    # box fusion for the multi-scale boost and Ensemble Fusion
-huggingface_hub          # imported by doclayout-yolo
-pillow>=10
-numpy
-opencv-contrib-python
-google-genai
-python-dotenv
-
-# PyTorch is NOT listed on purpose: install the build that matches your hardware first, see README.md.
-#   NVIDIA GPU (CUDA 12.8):  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-#   CPU only:                pip install torch torchvision
-
-
+# Install PyTorch separately for the machine's hardware before this file:
+# NVIDIA GPU (example CUDA 12.8):
+#   python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# CPU-only / macOS:
+#   python -m pip install torch torchvision

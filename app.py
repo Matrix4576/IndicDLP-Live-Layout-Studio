@@ -9,19 +9,22 @@ Run:  python -m streamlit run app.py
 from __future__ import annotations
 
 import base64
+import asyncio
 import collections
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import io
 import json
 import math
 import os
 import time
+import threading
 import uuid
 import urllib.request
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from gemini_scheduler import GeminiRequestScheduler
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -32,13 +35,23 @@ from PIL import Image, ImageDraw, ImageFont
 from i18n import LANGS, label as tr
 
 ROOT = Path(__file__).resolve().parent
+
+
+@st.cache_resource(show_spinner=False)
+def _batch_job_store() -> tuple[dict[str, dict], threading.Lock, threading.Lock, GeminiRequestScheduler]:
+    """Keep worker state, inference locks, and OCR pacing across script reruns."""
+    return {}, threading.Lock(), threading.Lock(), GeminiRequestScheduler(max_concurrent=3)
+
+
+BATCH_JOBS, BATCH_JOBS_LOCK, MODEL_INFERENCE_LOCK, GEMINI_SCHEDULER = _batch_job_store()
 load_dotenv(ROOT / ".env")
 WEIGHTS = ROOT / "weights"
 ESPCN_MODEL = ROOT / "ESPCN_x2.pb"
 EXAMPLE_DIRS = [ROOT / "data" / "examples", ROOT / "fig" / "images"]
 annotation_view = components.declare_component("indicdlp_annotation_view", path=str(ROOT / "annotation_view"))
 ZENODO = "https://zenodo.org/records/15881917/files/{}?download=1"
-DEFAULTS = dict(conf=0.25, iou=0.70, imgsz=1024, speed="Normal", boost=True, fuse=True, lang="en")
+DEFAULTS = dict(conf=0.35, iou=0.70, imgsz=1024, speed="Normal", boost=True, fuse=True, lang="en",
+                gemini_model="Gemini 3.1 Flash-Lite")
 
 st.set_page_config(page_title="IndicDLP Live Layout Studio", layout="wide")
 
@@ -74,10 +87,9 @@ MODEL_CLASS_NAMES = [
 GROUPS: list[tuple[str, dict[str, str]]] = [
     ("Headlines", {"headline": "#22c55e"}),
     ("Subtitles", {"subtitle": "#f97316"}),
-    ("Paragraphs (Body / Text)", {"paragraph": "#3b82f6"}),
+    ("Body / Text", {"paragraph": "#3b82f6"}),
     ("Images", {"image": "#06b6d4"}),
     ("Captions", {"caption": "#67e8f9"}),
-    ("Advertisements", {"advertisement": "#b45309"}),
 ]
 COLORS = {name: col for _, members in GROUPS for name, col in members.items()}
 
@@ -86,7 +98,9 @@ SUBTITLE_CLASSES = {"sub-headline", "subsub-headline", "chapter-title", "section
                     "sub-section-title", "subsub-section-title"}
 IMAGE_CLASSES = {"figure", "table", "formula", "flag"}
 CAPTION_CLASSES = {"figure-caption", "table-caption"}
-NON_TEXT_CLASSES = {"image", "advertisement"}
+NON_TEXT_CLASSES = {"image"}
+JSON_LABELS = {"headline": "Headline", "subtitle": "Subtitle", "paragraph": "BodyText",
+               "image": "Image", "caption": "Caption"}
 
 
 def normalized_label(source_label: str) -> str:
@@ -99,7 +113,7 @@ def normalized_label(source_label: str) -> str:
     if source_label in CAPTION_CLASSES:
         return "caption"
     if source_label == "advertisement":
-        return "advertisement"
+        return "image"
     return "paragraph"
 
 
@@ -197,14 +211,70 @@ def reading_order(dets: list[dict]) -> list[dict]:
     return sorted(dets, key=lambda d: (round(d["box"][1] / 40), d["box"][0]))
 
 
+def box_area(box) -> float:
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def overlap_metrics(a, b) -> tuple[float, float]:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    intersection = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a, area_b = box_area(a), box_area(b)
+    union = area_a + area_b - intersection
+    return intersection / union if union else 0.0, intersection / area_a if area_a else 0.0
+
+
+def prune_redundant_detections(dets: list[dict]) -> list[dict]:
+    """Prefer semantic parent regions and discard redundant nested/duplicate boxes."""
+    priority = {"image": 0, "advertisement": 0, "headline": 1, "subtitle": 1, "caption": 1, "paragraph": 2}
+    ordered = sorted(dets, key=lambda d: (priority.get(d["label"], 2), -float(d["conf"]), -box_area(d["box"])))
+    kept: list[dict] = []
+    for candidate in ordered:
+        drop = False
+        candidate_box = candidate["box"]
+        candidate_area = box_area(candidate_box)
+        for parent in kept:
+            parent_box = parent["box"]
+            iou, candidate_covered = overlap_metrics(candidate_box, parent_box)
+            parent_area = box_area(parent_box)
+            parent_priority = priority.get(parent["label"], 2)
+            candidate_priority = priority.get(candidate["label"], 2)
+
+            # A detected illustration, table, formula, or advert owns its interior.
+            if parent["label"] in NON_TEXT_CLASSES and candidate_covered >= 0.88:
+                drop = True
+                break
+            # Avoid treating a near-identical figure/headline region as a paragraph.
+            if candidate["label"] == "paragraph" and parent["label"] in NON_TEXT_CLASSES and iou >= 0.62:
+                drop = True
+                break
+            # Keep a specific heading/caption instead of a nested generic paragraph.
+            if (candidate["label"] == "paragraph" and parent["label"] in {"headline", "subtitle", "caption"}
+                    and candidate_covered >= 0.88):
+                drop = True
+                break
+            # Remove nested repeats and very high overlap duplicates across classes.
+            if parent["label"] == candidate["label"] and parent_area > candidate_area and candidate_covered >= 0.96:
+                drop = True
+                break
+            if iou >= 0.90 and parent_priority <= candidate_priority:
+                drop = True
+                break
+        if not drop:
+            kept.append(candidate)
+    return reading_order(kept)
+
+
 def run_model(key: str, image: Image.Image, cfg: dict, device: str) -> tuple[list[dict], float]:
-    t0 = time.perf_counter()
-    scales = [cfg["imgsz"]]
-    if cfg["boost"]:
-        scales.append(1280 if cfg["imgsz"] < 1280 else 1024)  # a second scale recovers small / faint regions
-    passes = [predict_once(key, image, cfg["conf"], cfg["iou"], s, device) for s in scales]
-    dets = fuse(passes, image.size, cfg["conf"], 0.6) if len(passes) > 1 else passes[0]
-    return reading_order(dets), time.perf_counter() - t0
+    with MODEL_INFERENCE_LOCK:
+        t0 = time.perf_counter()
+        scales = [cfg["imgsz"]]
+        if cfg["boost"]:
+            scales.append(1280 if cfg["imgsz"] < 1280 else 1024)  # a second scale recovers small / faint regions
+        passes = [predict_once(key, image, cfg["conf"], cfg["iou"], s, device) for s in scales]
+        dets = fuse(passes, image.size, cfg["conf"], 0.6) if len(passes) > 1 else passes[0]
+        dets = prune_redundant_detections(dets)
+        return dets, time.perf_counter() - t0
 
 
 def fit(image: Image.Image, max_w: int = 900) -> tuple[Image.Image, float]:
@@ -309,9 +379,99 @@ The detected region category is context only: {region_label}. Do not use it to i
 
 Return only the OCR transcription as plain text. Do not add a title, language name, label, translation, explanation, confidence estimate, quotation marks, markdown, or any other commentary. If no text is readable, return an empty response."""
 GEMINI_OCR_MODELS = {
-    "Gemini 3.1 Flash-Lite (faster)": "gemini-3.1-flash-lite",
+    "Gemini 3.1 Flash-Lite": "gemini-3.1-flash-lite",
     "Gemini 3.8 Flash": "gemini-3.8-flash",
 }
+
+
+def ocr_generation_config(types, max_output_tokens: int,
+                          response_mime_type: str | None = None):
+    """Build generation options shared by supported Gemini OCR models."""
+    options = {"max_output_tokens": max_output_tokens}
+    if response_mime_type:
+        options["response_mime_type"] = response_mime_type
+    return types.GenerateContentConfig(**options)
+GEMINI_KEY_NAMES = [
+    "GOOGLE_GEMINI_API_KEY_ONE", "GOOGLE_GEMINI_API_KEY_TWO", "GOOGLE_GEMINI_API_KEY_THREE",
+    "GOOGLE_GEMINI_API_KEY_FOUR", "GOOGLE_GEMINI_API_KEY_FIVE", "GOOGLE_GEMINI_API_KEY_SIX",
+    "GOOGLE_GEMINI_API_KEY_SEVEN",
+]
+
+
+def gemini_api_keys() -> list[tuple[int, str]]:
+    """Return configured keys as (display number, secret); never log secret values."""
+    names = [*GEMINI_KEY_NAMES[:-1], "GOOGLE_GEMINI_API_KEY_SEVEN", "GOOGLE_GEMIN_API_KEY_SEVEN"]
+    keys = []
+    for i, name in enumerate(names, 1):
+        value = os.getenv(name, "").strip()
+        if value and not any(existing == value for _, existing in keys):
+            keys.append((min(i, 7), value))
+    return keys
+
+
+def check_gemini_keys() -> list[dict]:
+    """Send a paced tiny generation request with each key and report its output or error."""
+    keys = gemini_api_keys()
+    if not keys:
+        print("[Gemini key check] ERROR | no configured API keys", flush=True)
+        return [{"key": "none", "status": "missing", "http_code": None}]
+
+    def check_one(item):
+        number, secret = item
+        started = time.perf_counter()
+        print(f"[Gemini key check] START | key={number}/{len(keys)} | prompt=what-is-2+2", flush=True)
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=secret, http_options=types.HttpOptions(
+                timeout=60_000, retry_options=types.HttpRetryOptions(attempts=1)
+            ))
+
+            def probe(_number: int, _secret: str):
+                return client.models.generate_content(
+                    model=GEMINI_OCR_MODELS[next(iter(GEMINI_OCR_MODELS))],
+                    contents="What is 2 + 2? Reply with only the number.",
+                    config=ocr_generation_config(
+                        types, 256
+                    ),
+                )
+
+            response, _used_number, _durations = GEMINI_SCHEDULER.execute(
+                [item], probe, retry_window_seconds=10.0
+            )
+            output = (response.text or "").strip() or "(empty response)"
+            candidate = response.candidates[0] if response.candidates else None
+            reason = getattr(candidate, "finish_reason", None)
+            finish_reason = getattr(reason, "name", str(reason)) if reason is not None else None
+            finish_reason = finish_reason.rsplit(".", 1)[-1].upper() if finish_reason else None
+            status = "empty response" if output == "(empty response)" else (
+                "truncated response" if finish_reason and "MAX_TOKENS" in finish_reason else "available"
+            )
+            row = {"key": f"{number}/{len(keys)}", "status": status,
+                   "http_code": 200, "output": output, "finish_reason": finish_reason,
+                   "elapsed_seconds": round(time.perf_counter() - started, 2)}
+            print(f"[Gemini key check] OK | key={row['key']} | http_code=200 | output={output!r} | finish_reason={finish_reason} | elapsed={row['elapsed_seconds']}s", flush=True)
+            return row
+        except Exception as exc:
+            code = (getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                    or getattr(exc, "last_status_code", None))
+            response = getattr(exc, "response", None)
+            code = code or getattr(response, "status_code", None)
+            if code is not None:
+                try: code = int(code)
+                except (TypeError, ValueError): pass
+            detail = "rate/quota limited" if code == 429 else "invalid/revoked key" if code in (400, 401, 403) else type(exc).__name__
+            error = str(exc).replace(secret, "[redacted]").strip() or type(exc).__name__
+            error = error[:500]
+            row = {"key": f"{number}/{len(keys)}", "status": detail, "http_code": code,
+                   "output": f"ERROR: {error}",
+                   "elapsed_seconds": round(time.perf_counter() - started, 2)}
+            print(f"[Gemini key check] ERROR | key={row['key']} | http_code={code or 'unknown'} | output={row['output']} | elapsed={row['elapsed_seconds']}s", flush=True)
+            return row
+
+    # A probe per configured key is retained, but sent one at a time through
+    # the same scheduler as OCR so a new Streamlit session cannot create a burst.
+    return [check_one(item) for item in keys]
 
 
 @st.cache_resource(show_spinner=False)
@@ -323,25 +483,25 @@ def get_gemini_client(api_key: str):
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=60_000,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
+            retry_options=types.HttpRetryOptions(
+                attempts=1
+            )
+        )
     )
 
 
-def gemini_ocr(image_jpeg: bytes, region_label: str, model_name: str) -> str:
+def gemini_ocr(image_jpeg: bytes, region_label: str, model_name: str,
+               api_key: str, key_number: int, key_count: int) -> str:
     started = time.perf_counter()
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     print(
-        f"[Gemini OCR] START {timestamp} | model={model_name} | class={region_label} "
+        f"[Gemini OCR] START {timestamp} | key={key_number}/{key_count} | model={model_name} | class={region_label} "
         f"| crop_bytes={len(image_jpeg)}",
         flush=True,
     )
-    api_key = os.getenv("GOOGLE_GEMINI_API_KEY")
     try:
         from google.genai import types
 
-        if not api_key:
-            raise RuntimeError("GOOGLE_GEMINI_API_KEY is missing. Add it to the project .env file and restart the app.")
         client = get_gemini_client(api_key)
         response = client.models.generate_content(
             model=model_name,
@@ -349,17 +509,13 @@ def gemini_ocr(image_jpeg: bytes, region_label: str, model_name: str) -> str:
                 GEMINI_OCR_PROMPT.format(region_label=region_label),
                 types.Part.from_bytes(data=image_jpeg, mime_type="image/jpeg"),
             ],
-            config=types.GenerateContentConfig(
-                response_mime_type="text/plain",
-                max_output_tokens=2048,
-                thinking_config=types.ThinkingConfig(thinking_level="low"), # type: ignore
-            ),
+            config=ocr_generation_config(types, 2048, "text/plain"),
         )
         text = (response.text or "").strip()
         elapsed = time.perf_counter() - started
         print(
             f"[Gemini OCR] SUCCESS {datetime.now().astimezone().isoformat(timespec='seconds')} "
-            f"| model={model_name} | class={region_label} | elapsed={elapsed:.2f}s "
+            f"| key={key_number}/{key_count} | model={model_name} | class={region_label} | elapsed={elapsed:.2f}s "
             f"| chars={len(text)}",
             flush=True,
         )
@@ -371,11 +527,98 @@ def gemini_ocr(image_jpeg: bytes, region_label: str, model_name: str) -> str:
         elapsed = time.perf_counter() - started
         print(
             f"[Gemini OCR] ERROR {datetime.now().astimezone().isoformat(timespec='seconds')} "
-            f"| model={model_name} | class={region_label} | elapsed={elapsed:.2f}s "
+            f"| key={key_number}/{key_count} | model={model_name} | class={region_label} | elapsed={elapsed:.2f}s "
             f"| error={type(exc).__name__}: {message}",
             flush=True,
         )
         raise RuntimeError(f"Gemini OCR failed: {message}") from exc
+
+
+async def gemini_ocr_async(image_jpeg: bytes, region_label: str, model_name: str,
+                          api_key: str, key_number: int, key_count: int) -> str:
+    """Send one OCR request through the SDK's native async client."""
+    started = time.perf_counter()
+    print(
+        f"[Gemini OCR] START {datetime.now().astimezone().isoformat(timespec='seconds')} "
+        f"| key={key_number}/{key_count} | model={model_name} | class={region_label} "
+        f"| crop_bytes={len(image_jpeg)} | async=true",
+        flush=True,
+    )
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=60_000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    try:
+        response = await client.aio.models.generate_content(
+            model=model_name,
+            contents=[
+                GEMINI_OCR_PROMPT.format(region_label=region_label),
+                types.Part.from_bytes(data=image_jpeg, mime_type="image/jpeg"),
+            ],
+            config=ocr_generation_config(types, 2048, "text/plain"),
+        )
+        text = (response.text or "").strip()
+        print(
+            f"[Gemini OCR] SUCCESS {datetime.now().astimezone().isoformat(timespec='seconds')} "
+            f"| key={key_number}/{key_count} | model={model_name} | class={region_label} "
+            f"| elapsed={time.perf_counter() - started:.2f}s | chars={len(text)} | async=true",
+            flush=True,
+        )
+        return text
+    except Exception as exc:
+        message = str(exc).replace(api_key, "[hidden]") if api_key else str(exc)
+        print(
+            f"[Gemini OCR] ERROR {datetime.now().astimezone().isoformat(timespec='seconds')} "
+            f"| key={key_number}/{key_count} | model={model_name} | class={region_label} "
+            f"| elapsed={time.perf_counter() - started:.2f}s | error={type(exc).__name__}: {message} | async=true",
+            flush=True,
+        )
+        raise RuntimeError(f"Gemini OCR failed: {message}") from exc
+    finally:
+        try:
+            await client.aio.aclose()
+        except Exception as close_exc:
+            print(f"[Gemini OCR] async client close warning: {type(close_exc).__name__}", flush=True)
+
+
+def gemini_ocr_with_failover(
+    image_jpeg: bytes,
+    region_label: str,
+    model_name: str,
+    keys: list[tuple[int, str]],
+    start_index: int = 0,
+) -> tuple[str, int, list[float]]:
+    """Use the shared paced scheduler; fall back across keys after failures."""
+    def request(key_number: int, api_key: str) -> str:
+        text = gemini_ocr(image_jpeg, region_label, model_name, api_key, key_number, len(keys))
+        if not text.strip():
+            raise RuntimeError("Gemini returned an empty transcription")
+        return text
+
+    return GEMINI_SCHEDULER.execute(keys, request, start_index=start_index)
+
+
+async def gemini_ocr_with_failover_async(
+    image_jpeg: bytes,
+    region_label: str,
+    model_name: str,
+    keys: list[tuple[int, str]],
+    start_index: int = 0,
+) -> tuple[str, int, list[float]]:
+    """Run native async OCR with the same shared key rotation and quota pacing."""
+    async def request(key_number: int, api_key: str) -> str:
+        text = await gemini_ocr_async(image_jpeg, region_label, model_name, api_key, key_number, len(keys))
+        if not text.strip():
+            raise RuntimeError("Gemini returned an empty transcription")
+        return text
+
+    return await GEMINI_SCHEDULER.execute_async(keys, request, start_index=start_index)
 
 
 def region_record_key(result_id: str, model_key: str, index: int) -> str:
@@ -385,11 +628,11 @@ def region_record_key(result_id: str, model_key: str, index: int) -> str:
 def ensure_region_ocr(result_id: str, model_key: str, index: int, detection: dict,
                       bounds: tuple[int, int, int, int], crop: Image.Image,
                       gemini_model: str | None = None) -> dict:
-    """Attempt OCR once for this detection in this result set and retain its full record."""
+    """Transcribe this detection with key failover and retain its full record."""
     record_key = region_record_key(result_id, model_key, index)
     records = st.session_state.setdefault("region_records", {})
     record = records.get(record_key)
-    if record is not None and record.get("ocr", {}).get("attempted"):
+    if record is not None and record.get("ocr", {}).get("status") == "complete":
         return record
 
     x1, y1, x2, y2 = bounds
@@ -411,10 +654,504 @@ def ensure_region_ocr(result_id: str, model_key: str, index: int, detection: dic
     }
     records[record_key] = record
     try:
-        record["ocr"].update(status="complete", text=gemini_ocr(image_jpeg, detection["label"], model_name))
+        keys = gemini_api_keys()
+        if not keys:
+            raise RuntimeError("No Gemini API keys found. Check the numbered GOOGLE_GEMINI_API_KEY_* entries in .env.")
+        text, key_number, attempts = asyncio.run(gemini_ocr_with_failover_async(
+            image_jpeg, detection["label"], model_name, keys, index % len(keys)
+        ))
+        record["ocr"].update(status="complete", text=text, api_key_number=key_number,
+                              attempts=len(attempts))
     except Exception as exc:
         record["ocr"].update(status="error", error=str(exc))
     return record
+
+
+async def transcribe_regions_async(result_id: str, tasks: list[tuple[str, int, dict, tuple, Image.Image]],
+                                   model_name: str, progress=None) -> tuple[int, int, int]:
+    """Transcribe independent regions concurrently with a bounded async worker set."""
+    keys = gemini_api_keys()
+    if not keys:
+        raise RuntimeError("No Gemini API keys found. Check the numbered GOOGLE_GEMINI_API_KEY_* entries in .env.")
+    records = st.session_state.setdefault("region_records", {})
+    pending = []
+    skipped = 0
+    for model_key, index, detection, bounds, crop in tasks:
+        record_key = region_record_key(result_id, model_key, index)
+        previous = records.get(record_key)
+        if previous and previous.get("ocr", {}).get("status") == "complete":
+            skipped += 1
+            continue
+        x1, y1, x2, y2 = bounds
+        image_buf = io.BytesIO()
+        crop.convert("RGB").save(image_buf, format="JPEG", quality=88, optimize=True)
+        record = {
+            "region_id": f"{model_key}-{index + 1}", "model": model_key, "index": index,
+            "class": detection["label"], "source_class": detection.get("source_label", detection["label"]),
+            "confidence": float(detection["conf"]), "box_xyxy_px": [x1, y1, x2, y2],
+            "crop": {"width_px": crop.width, "height_px": crop.height, "format": "image/jpeg"},
+            "ocr": {"attempted": True, "status": "pending", "model": model_name, "text": "", "error": None},
+        }
+        records[record_key] = record
+        pending.append((record_key, detection, image_buf.getvalue()))
+
+    completed = errors = 0
+    if pending:
+        concurrency = min(3, len(pending))
+        semaphore = asyncio.Semaphore(concurrency)
+        print(f"[Gemini OCR] BATCH start | regions={len(pending)} | concurrency={concurrency} | model={model_name}", flush=True)
+
+        async def transcribe_one(task_number: int, item: tuple[str, dict, bytes]):
+            record_key, detection, image_jpeg = item
+            async with semaphore:
+                try:
+                    result = await gemini_ocr_with_failover_async(
+                        image_jpeg, detection["label"], model_name, keys, task_number % len(keys)
+                    )
+                    return record_key, result, None
+                except Exception as exc:
+                    return record_key, None, exc
+
+        requests = [transcribe_one(number, item) for number, item in enumerate(pending)]
+        for done, future in enumerate(asyncio.as_completed(requests), 1):
+            try:
+                record_key, result, error = await future
+                if error is not None:
+                    records[record_key]["ocr"].update(status="error", error=str(error))
+                    errors += 1
+                else:
+                    text, key_number, attempts = result # type: ignore
+                    records[record_key]["ocr"].update(status="complete", text=text, api_key_number=key_number,
+                                                        attempts=len(attempts))
+                    completed += 1
+            except asyncio.CancelledError:
+                raise
+            if progress:
+                progress.progress(done / len(pending), text=f"Gemini completed {done} of {len(pending)} regions")
+        print(f"[Gemini OCR] BATCH done | completed={completed} | errors={errors} | already_processed={skipped}", flush=True)
+    return completed, errors, skipped
+
+
+def build_task_export(task_id: int, image_name: str, source_filename: str | None,
+                      page: Image.Image, detections: list[dict], ocr_texts: dict[int, str]) -> dict:
+    """Build one task in the existing page JSON schema."""
+    json_regions = []
+    for number, detection in enumerate(detections, 1):
+        x1, y1, x2, y2 = [float(v) for v in detection["box"]]
+        ocr_text = ocr_texts.get(number - 1, "") or ""
+        json_regions.append({
+            "n": number,
+            "region_id": f"r{number}",
+            "label": JSON_LABELS[detection["label"]],
+            "box_xyxy": [x1, y1, x2, y2],
+            "box_percent": {
+                "x": x1 / page.width * 100,
+                "y": y1 / page.height * 100,
+                "width": (x2 - x1) / page.width * 100,
+                "height": (y2 - y1) / page.height * 100,
+                "rotation": 0,
+            },
+            "ocr_text": ocr_text,
+            "ocr_lines": ocr_text.splitlines() if ocr_text else [],
+            "origin": None,
+        })
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+    return {
+        "task_id": task_id,
+        "annotation_id": task_id,
+        "image": source_filename or f"{image_name}.jpg",
+        "width": page.width,
+        "height": page.height,
+        "created_at": stamp,
+        "updated_at": stamp,
+        "region_count": len(json_regions),
+        "ocr_count": sum(bool(region["ocr_text"]) for region in json_regions),
+        "regions": json_regions,
+    }
+
+
+def _batch_eta_seconds(job: dict) -> float | None:
+    if job.get("status") in {"complete", "completed_with_errors"}:
+        return 0.0
+    total_files = max(1, int(job.get("files_total", 0)))
+    files_done = int(job.get("files_done", 0))
+    layout_pages = int(job.get("layout_pages_done", 0))
+    avg_layout = (job.get("layout_seconds_total", 0.0) / layout_pages) if layout_pages else None
+    avg_regions = (job.get("regions_total", 0) / layout_pages) if layout_pages else None
+    api_attempts = int(job.get("api_attempts", 0))
+    avg_api_call = (job.get("api_seconds_total", 0.0) / api_attempts) if api_attempts else None
+    regions_tried = int(job.get("ocr_regions_done", 0))
+    avg_attempts_per_region = (api_attempts / regions_tried) if regions_tried else 1.0
+    workers = max(1, int(job.get("concurrency", 1)))
+    avg_region_seconds = (
+        avg_api_call * avg_attempts_per_region * 1.25 / workers if avg_api_call is not None else None
+    )
+
+    stage = job.get("stage")
+    if stage == "layout":
+        remaining_pages = max(0, total_files - files_done)
+        if avg_layout is None:
+            return None
+        eta = remaining_pages * avg_layout
+        if avg_regions is not None and avg_region_seconds is not None:
+            eta += remaining_pages * avg_regions * avg_region_seconds
+        return eta
+    if stage == "ocr":
+        future_pages = max(0, total_files - files_done - 1)
+        current_regions_left = max(
+            0, int(job.get("current_regions", 0)) - int(job.get("current_regions_done", 0))
+        )
+        if avg_region_seconds is None and current_regions_left:
+            return None
+        eta = current_regions_left * (avg_region_seconds or 0.0)
+        if future_pages:
+            if avg_layout is None:
+                return None
+            eta += future_pages * avg_layout
+            if avg_regions is not None and avg_region_seconds is not None:
+                eta += future_pages * avg_regions * avg_region_seconds
+        return eta
+    return None
+
+
+def _update_batch_job(job_id: str, **updates) -> None:
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if job is None:
+            return
+        job.update(updates)
+        job["eta_seconds"] = _batch_eta_seconds(job)
+
+
+def _record_batch_region(job_id: str, attempt_seconds: list[float],
+                         file_name: str, region_number: int, error: str | None) -> None:
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if job is None:
+            return
+        job["api_seconds_total"] += sum(attempt_seconds)
+        job["api_attempts"] += len(attempt_seconds)
+        job["ocr_regions_done"] += 1
+        job["regions_done"] += 1
+        job["current_regions_done"] += 1
+        if error:
+            job["failed_regions"] += 1
+            job["region_failures"].append({
+                "file": file_name,
+                "region": region_number,
+                "error": error[:300],
+            })
+        else:
+            job["successful_regions"] += 1
+        job["avg_api_call_seconds"] = (
+            job["api_seconds_total"] / job["api_attempts"] if job["api_attempts"] else None
+        )
+        job["eta_seconds"] = _batch_eta_seconds(job)
+
+
+def _batch_detect_page(page: Image.Image, cfg: dict, device: str) -> tuple[list[dict], float, list[str]]:
+    results: dict[str, dict] = {}
+    warnings = []
+    started = time.perf_counter()
+    for key in cfg["models"]:
+        try:
+            detections, elapsed = run_model(key, page, cfg, device)
+            results[key] = {"dets": detections, "elapsed": elapsed}
+        except Exception as exc:  # keep the batch moving if one model fails
+            warnings.append(f"{MODELS[key].title}: {type(exc).__name__}: {exc}")
+    if not results:
+        raise RuntimeError("All selected layout models failed. " + "; ".join(warnings))
+
+    if cfg["fuse"] and len(results) >= 2:
+        try:
+            fuse_started = time.perf_counter()
+            detections = fuse([row["dets"] for row in results.values()], page.size, cfg["conf"], 0.55)
+            detections = prune_redundant_detections(detections)
+            results["fusion"] = {
+                "dets": detections,
+                "elapsed": sum(row["elapsed"] for row in results.values()) + time.perf_counter() - fuse_started,
+            }
+        except Exception as exc:
+            warnings.append(f"Ensemble fusion: {type(exc).__name__}: {exc}")
+
+    selected_key = "fusion" if "fusion" in results else next(iter(results))
+    return results[selected_key]["dets"], time.perf_counter() - started, warnings
+
+
+async def _batch_transcribe_regions(job_id: str, file_name: str,
+                                    regions: list[tuple[int, dict, tuple, Image.Image]],
+                                    model_name: str, keys: list[tuple[int, str]]) -> tuple[dict[int, str], list[dict]]:
+    if not regions:
+        return {}, []
+
+    pending = []
+    for number, (detection_index, detection, _bounds, crop) in enumerate(regions):
+        buffer = io.BytesIO()
+        crop.convert("RGB").save(buffer, format="JPEG", quality=88, optimize=True)
+        pending.append((detection_index, detection, buffer.getvalue(), number % len(keys)))
+
+    transcriptions: dict[int, str] = {}
+    region_errors: list[dict] = []
+    concurrency = min(3, len(pending))
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def transcribe_one(item):
+        detection_index, detection, image_jpeg, start_index = item
+        async with semaphore:
+            try:
+                result = await gemini_ocr_with_failover_async(
+                    image_jpeg, detection["label"], model_name, keys, start_index
+                )
+                return detection_index, result, None
+            except Exception as exc:  # noqa: BLE001 - retain the page and report this region
+                return detection_index, None, exc
+
+    requests = [transcribe_one(item) for item in pending]
+    for future in asyncio.as_completed(requests):
+        detection_index, result, error = await future
+        if error is not None:
+            attempt_seconds = getattr(error, "attempt_seconds", [])
+            message = f"{type(error).__name__}: {error}"[:300]
+            region_errors.append({"region": detection_index + 1, "error": message})
+            _record_batch_region(job_id, attempt_seconds, file_name, detection_index + 1, message)
+        else:
+            text, _key_number, attempt_seconds = result # type: ignore
+            transcriptions[detection_index] = text
+            _record_batch_region(job_id, attempt_seconds, file_name, detection_index + 1, None)
+    return transcriptions, region_errors
+
+
+def _run_batch_job(job_id: str, files: list[dict], cfg: dict, model_name: str,
+                   keys: list[tuple[int, str]]) -> None:
+    task_exports = []
+    file_errors: list[dict] = []
+    file_warnings: list[dict] = []
+    outcomes: list[dict] = []
+    page_json_files: list[tuple[str, str]] = []
+    try:
+        if not keys:
+            raise RuntimeError("No Gemini API keys are configured.")
+        device = device_name()
+        _update_batch_job(job_id, status="running", stage="layout", message="Starting layout detection", device=device)
+        for position, item in enumerate(files, 1):
+            file_name = item["name"]
+            _update_batch_job(job_id, stage="layout", current_file=file_name,
+                              current_file_number=position, current_regions=0,
+                              current_regions_done=0, message=f"Detecting layout: {file_name}")
+            try:
+                with Image.open(io.BytesIO(item["data"])) as opened:
+                    page = opened.convert("RGB")
+                detections, layout_elapsed, warnings = _batch_detect_page(page, cfg, device)
+                regions = []
+                for detection_index, detection in enumerate(detections):
+                    if detection["label"] == "image":
+                        continue
+                    bounds = crop_bounds(page, detection["box"])
+                    crop = page.crop(bounds) if bounds else None
+                    if bounds is not None and crop is not None:
+                        regions.append((detection_index, detection, bounds, crop))
+
+                with BATCH_JOBS_LOCK:
+                    job = BATCH_JOBS[job_id]
+                    job["layout_pages_done"] += 1
+                    job["layout_seconds_total"] += layout_elapsed
+                    job["regions_total"] += len(regions)
+                    job["current_regions"] = len(regions)
+                    job["current_regions_done"] = 0
+                    job["concurrency"] = max(1, min(3, len(keys), len(regions)))
+                    job["stage"] = "ocr"
+                    job["message"] = f"Transcribing {len(regions)} regions: {file_name}"
+                    job["eta_seconds"] = _batch_eta_seconds(job)
+
+                ocr_texts, region_errors = asyncio.run(
+                    _batch_transcribe_regions(job_id, file_name, regions, model_name, keys)
+                )
+                task_export = build_task_export(
+                    position, Path(file_name).stem, file_name, page, detections, ocr_texts
+                )
+                task_exports.append(task_export)
+                json_path = batch_json_filename(position, file_name)
+                page_json_files.append((json_path, json.dumps(task_export, indent=2, ensure_ascii=False)))
+                if warnings:
+                    file_warnings.append({"file": file_name, "warnings": warnings})
+                outcome = {
+                    "file": file_name,
+                    "status": "completed_with_errors" if region_errors or warnings else "complete",
+                    "task_id": position,
+                    "json_file": json_path,
+                    "region_count": len(detections),
+                    "ocr_regions": len(regions),
+                    "transcribed_regions": len(ocr_texts),
+                    "region_errors": region_errors,
+                    "warnings": warnings,
+                }
+                outcomes.append(outcome)
+                with BATCH_JOBS_LOCK:
+                    job = BATCH_JOBS[job_id]
+                    job["files_done"] += 1
+                    job["current_regions"] = 0
+                    job["current_regions_done"] = 0
+                    job["stage"] = "layout" if position < len(files) else "finalizing"
+                    job["message"] = f"Prepared {file_name}"
+                    job["file_warnings"] = list(file_warnings)
+                    job["eta_seconds"] = _batch_eta_seconds(job)
+            except Exception as exc:  # continue after an unreadable file or model error
+                error_message = f"{type(exc).__name__}: {exc}"[:300]
+                file_errors.append({"file": file_name, "error": error_message})
+                outcomes.append({"file": file_name, "status": "failed", "error": error_message})
+                with BATCH_JOBS_LOCK:
+                    job = BATCH_JOBS[job_id]
+                    job["files_done"] += 1
+                    job["failed_files"] = len(file_errors)
+                    job["file_errors"] = list(file_errors)
+                    job["current_regions"] = 0
+                    job["current_regions_done"] = 0
+                    job["stage"] = "layout" if position < len(files) else "finalizing"
+                    job["message"] = f"Skipped {file_name}: {file_errors[-1]['error']}"
+                    job["eta_seconds"] = _batch_eta_seconds(job)
+
+        manifest = {
+            "batch_id": job_id,
+            "files_total": len(files),
+            "files_completed": sum(item.get("status") == "complete" for item in outcomes),
+            "files_with_issues": sum(item.get("status") == "completed_with_errors" for item in outcomes),
+            "files_failed": sum(item.get("status") == "failed" for item in outcomes),
+            "files": outcomes,
+        }
+        archive_bytes = build_batch_archive(page_json_files, manifest)
+        with BATCH_JOBS_LOCK:
+            job = BATCH_JOBS[job_id]
+            status = "completed_with_errors" if job["failed_regions"] or file_errors or file_warnings else "complete"
+            job.update(
+                status=status,
+                stage="complete",
+                message="Batch ready for download",
+                files_done=len(files),
+                successful_files=len(task_exports),
+                failed_files=len(file_errors),
+                file_errors=file_errors,
+                file_warnings=file_warnings,
+                file_outcomes=outcomes,
+                export_zip=archive_bytes,
+                export_zip_name=f"batch_annotations_{job_id[:8]}.zip",
+                export_json=json.dumps(task_exports, indent=2, ensure_ascii=False),
+            )
+            job["eta_seconds"] = 0.0
+    except Exception as exc:  # noqa: BLE001 - surface unexpected batch-level failures
+        _update_batch_job(job_id, status="failed", stage="failed",
+                          message=f"Batch failed: {type(exc).__name__}: {exc}"[:500])
+
+
+def start_batch_job(files: list[dict], cfg: dict, model_name: str) -> str:
+    job_id = uuid.uuid4().hex
+    keys = gemini_api_keys()
+    with BATCH_JOBS_LOCK:
+        BATCH_JOBS[job_id] = {
+            "status": "queued", "stage": "queued", "message": "Queued for processing",
+            "files_total": len(files), "files_done": 0, "successful_files": 0, "failed_files": 0,
+            "regions_total": 0, "regions_done": 0, "successful_regions": 0, "failed_regions": 0,
+            "current_regions": 0, "current_regions_done": 0, "current_file": "",
+            "layout_pages_done": 0, "layout_seconds_total": 0.0,
+            "api_seconds_total": 0.0, "api_attempts": 0, "ocr_regions_done": 0,
+            "avg_api_call_seconds": None, "eta_seconds": None,
+            "concurrency": max(1, min(3, len(keys))), "region_failures": [], "file_errors": [], "file_warnings": [],
+            "export_json": None,
+        }
+    worker = threading.Thread(
+        target=_run_batch_job,
+        args=(job_id, files, dict(cfg), model_name, keys),
+        name=f"batch-{job_id[:8]}",
+        daemon=True,
+    )
+    worker.start()
+    return job_id
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+@st.fragment(run_every=2)
+def batch_job_panel(job_id: str) -> None:
+    with BATCH_JOBS_LOCK:
+        job = dict(BATCH_JOBS.get(job_id, {}))
+    if not job:
+        st.warning("Batch job state is unavailable. The app may have restarted.")
+        return
+
+    terminal_refresh_key = f"batch_terminal_refresh_{job_id}"
+    if job.get("status") in {"complete", "completed_with_errors", "failed"} and not st.session_state.get(terminal_refresh_key):
+        st.session_state[terminal_refresh_key] = True
+        st.rerun(scope="app")
+
+    status = job.get("status")
+    total_files = max(1, int(job.get("files_total", 0)))
+    files_done = int(job.get("files_done", 0))
+    progress = files_done / total_files
+    if status == "running":
+        if job.get("stage") == "ocr" and job.get("current_regions"):
+            fraction = job["current_regions_done"] / max(1, job["current_regions"])
+            progress = (files_done + 0.2 + 0.8 * fraction) / total_files
+        elif job.get("stage") == "layout":
+            progress = (files_done + 0.1) / total_files
+        progress = min(0.99, max(0.0, progress))
+        st.progress(progress, text=job.get("message", "Processing batch"))
+        st.caption(
+            f"Files {files_done}/{job['files_total']} · OCR regions "
+            f"{job['regions_done']}/{job['regions_total']} · failed regions {job['failed_regions']}"
+        )
+        avg_call = job.get("avg_api_call_seconds")
+        eta = job.get("eta_seconds")
+        if eta is not None:
+            finish = datetime.now().astimezone() + timedelta(seconds=eta)
+            timing = f"Estimated finish {finish.strftime('%H:%M:%S')} (about {_format_duration(eta)} left)"
+            if avg_call is not None:
+                timing += f" · avg API call {avg_call:.1f}s"
+            st.caption(timing)
+        else:
+            st.caption("ETA will appear after layout and OCR timings are available.")
+    elif status in {"complete", "completed_with_errors"}:
+        if status == "complete":
+            st.success(f"Batch ready: {job['successful_files']} files, {job['successful_regions']} OCR regions.")
+        else:
+            st.warning(
+                f"Batch finished with issues: {job['successful_files']} files exported, "
+                f"{job['failed_files']} files skipped, {job['failed_regions']} regions exhausted all keys."
+            )
+        if job.get("export_zip"):
+            st.download_button(
+                "Download one JSON per page (ZIP)",
+                job["export_zip"],
+                job.get("export_zip_name", "batch_annotations.zip"),
+                "application/zip",
+                key=f"download_batch_zip_{job_id}",
+                help="The archive contains one task JSON per processed page and a manifest for every uploaded file.",
+            )
+        if job.get("export_json"):
+            st.download_button(
+                "Download combined JSON (compatibility)",
+                job["export_json"],
+                "batch_annotations.json",
+                "application/json",
+                key=f"download_batch_{job_id}",
+            )
+        for issue in job.get("region_failures", [])[:5]:
+            st.caption(f"{issue['file']} · region {issue['region']}: {issue['error']}")
+        for issue in job.get("file_errors", [])[:5]:
+            st.caption(f"{issue['file']}: {issue['error']}")
+        for issue in job.get("file_warnings", [])[:5]:
+            st.caption(f"{issue['file']}: {'; '.join(issue['warnings'])}")
+    elif status == "failed":
+        st.error(job.get("message", "Batch processing failed."))
+    else:
+        st.info(job.get("message", "Batch is queued."))
 
 
 def b64_jpeg(image: Image.Image, quality: int = 82) -> str:
@@ -442,7 +1179,7 @@ def feed_html(dets: list[dict], shown: int, lang: str) -> str:
         rows.append(
             f'<div class="feed-row" style="--c:{color_of(d)}"><span class="dot"></span>'
             f'<b>{escape(display_label(lang, d["label"]))}</b><span class="conf">{d["conf"] * 100:.0f}%</span>'
-            f'<span class="xy">#{i} · [{x1},{y1},{x2},{y2}]</span></div>')
+            f'<span class="xy">#{i} Â· [{x1},{y1},{x2},{y2}]</span></div>')
     return '<div class="feed">' + "".join(rows) + "</div>"
 
 
@@ -554,14 +1291,14 @@ def download_weights(spec: ModelSpec) -> None:
     WEIGHTS.mkdir(exist_ok=True)
     dest = WEIGHTS / spec.file
     tmp = dest.with_suffix(dest.suffix + ".part")
-    bar = st.progress(0.0, text=f"Downloading {spec.file}…")
+    bar = st.progress(0.0, text=f"Downloading {spec.file}â€¦")
     with urllib.request.urlopen(ZENODO.format(spec.file)) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length", 0)) or 1
         done = 0
         while chunk := r.read(1 << 20):
             f.write(chunk)
             done += len(chunk)
-            bar.progress(min(done / total, 1.0), text=f"Downloading {spec.file} · {done / 1e6:.0f}/{total / 1e6:.0f} MB")
+            bar.progress(min(done / total, 1.0), text=f"Downloading {spec.file} Â· {done / 1e6:.0f}/{total / 1e6:.0f} MB")
     tmp.replace(dest)
     bar.empty()
 
@@ -581,7 +1318,7 @@ def sidebar() -> dict:
         chosen: list[str] = []
         for key, spec in MODELS.items():
             ok, why = model_status(spec)
-            label = f"{spec.title}  ·  mAP {spec.map}"
+            label = f"{spec.title}  Â·  mAP {spec.map}"
             on = st.toggle(label, value=ok, key=f"use_{key}", disabled=not ok, help=why or spec.blurb)
             if on and ok:
                 chosen.append(key)
@@ -596,14 +1333,15 @@ def sidebar() -> dict:
                      help="Class names in the feed, chips, legend, tables and the final annotated page.")
         st.markdown("##### Gemini OCR")
         st.selectbox("OCR model", list(GEMINI_OCR_MODELS), key="gemini_model",
-                     help="Choose the model before running OCR on a region. Each region is sent only once.")
+                     help="Choose the model before running OCR. Failed regions are retried with the other configured API keys.")
         st.divider()
         st.markdown("##### Accuracy")
         boost = st.toggle("Multi-scale boost", key="boost",
                           help="Runs every model at two image sizes and fuses the boxes, recovering small or faint regions.")
         fuse_on = st.toggle("Ensemble fusion", key="fuse",
                             help="Merges the boxes of all enabled models into one more complete result.")
-        conf = st.slider("Confidence threshold", 0.05, 0.95, step=0.05, key="conf")
+        conf = st.slider("Confidence threshold", 0.05, 0.95, step=0.05, key="conf",
+                         help="Higher values keep fewer low-confidence regions; default is 0.35.")
         iou = st.slider("NMS IoU", 0.1, 0.95, step=0.05, key="iou")
         imgsz = st.select_slider("Inference size", [640, 800, 1024, 1280], key="imgsz")
         speed = st.select_slider("Reveal speed", ["Cinematic", "Normal", "Fast", "Instant"], key="speed")
@@ -621,12 +1359,12 @@ def step_delay(speed: str, n: int) -> float:
 def reveal(spec: ModelSpec, compute, shown_img: Image.Image, scale: float, cfg: dict, lang: str, device: str) -> dict | None:
     """One model's animated panel: show scan, run `compute`, then draw its boxes one by one."""
     card = st.empty()
-    card.html(f'<div class="model-card live"><h3>{spec.title}<span class="badge">loading…</span></h3>'
+    card.html(f'<div class="model-card live"><h3>{spec.title}<span class="badge">loadingâ€¦</span></h3>'
               f'<p>{spec.blurb}</p></div>')
     left, right = st.columns([1.35, 1], gap="large")
     with left:
         canvas_ph = st.empty()
-        canvas_ph.html(scan_html(shown_img, f"{spec.title.upper()} · ANALYSING"))
+        canvas_ph.html(scan_html(shown_img, f"{spec.title.upper()} Â· ANALYSING"))
     with right:
         stats_ph, prog_ph, chips_ph, feed_ph = st.empty(), st.empty(), st.empty(), st.empty()
 
@@ -657,7 +1395,7 @@ def reveal(spec: ModelSpec, compute, shown_img: Image.Image, scale: float, cfg: 
         right.info("No regions above the confidence threshold. Try lowering it.")
     else:
         prog_ph.html(progress_html(1.0, "Complete "))
-    card.html(f'<div class="model-card"><h3>{spec.title}<span class="badge">done · {len(dets)} regions</span></h3>'
+    card.html(f'<div class="model-card"><h3>{spec.title}<span class="badge">done Â· {len(dets)} regions</span></h3>'
               f'<p>{spec.blurb}</p></div>')
     st.divider()
     return dict(dets=dets, elapsed=elapsed)
@@ -682,7 +1420,8 @@ def analyse(image: Image.Image, cfg: dict, lang: str) -> None:
         def fused():
             t0 = time.perf_counter()
             dets = fuse([r["dets"] for r in results.values()], image.size, cfg["conf"], 0.55)
-            return reading_order(dets), sum(r["elapsed"] for r in results.values()) + time.perf_counter() - t0
+            dets = prune_redundant_detections(dets)
+            return dets, sum(r["elapsed"] for r in results.values()) + time.perf_counter() - t0
         r = reveal(FUSION, fused, shown_img, scale, cfg, lang, device)
         if r:
             results["fusion"] = r
@@ -738,17 +1477,22 @@ def show_detection_crop(model_title: str, number: int, detection: dict, bounds, 
     ocr_text_key = f"ocr_text_{record_key}"
     records = st.session_state.setdefault("region_records", {})
     if detection["label"] in NON_TEXT_CLASSES:
-        st.caption("OCR is skipped for image and advertisement regions.")
+        st.caption("OCR is skipped for image regions, including regions detected as advertisements.")
     else:
         selected_gemini_model = GEMINI_OCR_MODELS[st.session_state["gemini_model"]]
         record = records.get(record_key)
-        if record is None or not record.get("ocr", {}).get("attempted"):
-            st.caption(f"Selected model: {selected_gemini_model}. Choose a model in the left control panel, then run OCR when ready.")
+        if record is None or record.get("ocr", {}).get("status") != "complete":
+            if record and record.get("ocr", {}).get("status") == "error":
+                st.caption("All configured keys failed on the last attempt. Retry after checking the key or network status.")
+            else:
+                st.caption(f"Selected model: {selected_gemini_model}. Run OCR when ready.")
             if st.button("Run Gemini OCR", key=f"run_ocr_{record_key}", type="primary"):
                 with st.spinner(f"Waiting for {selected_gemini_model}"):
                     record = ensure_region_ocr(
                         result_id, model_key, detection_index, detection, bounds, crop, selected_gemini_model
                     )
+                if record["ocr"].get("status") == "complete" and not st.session_state.get(ocr_text_key):
+                    st.session_state[ocr_text_key] = record["ocr"].get("text", "")
         if record is not None:
             if record["ocr"]["status"] == "error":
                 st.error(record["ocr"]["error"])
@@ -757,13 +1501,13 @@ def show_detection_crop(model_title: str, number: int, detection: dict, bounds, 
             st.session_state.setdefault(ocr_text_key, record["ocr"].get("text", ""))
             st.text_area("OCR transcription (editable)", key=ocr_text_key, height=180)
             record["ocr"]["text"] = st.session_state[ocr_text_key]
-            st.caption(f"Model used: {record['ocr'].get('model')}. This region is sent to Gemini once per detection.")
+            st.caption(f"Model used: {record['ocr'].get('model')}. If its assigned key fails, the region is retried with the other configured keys.")
     if st.button("Close", key=f"close_{ocr_text_prefix}"):
         st.session_state["active_crop_dialog"] = None
         st.rerun()
 
 
-def summary(image_name: str, lang: str) -> None:
+def summary(image_name: str, lang: str, task_id: int = 1, source_filename: str | None = None) -> None:
     results = st.session_state.get("result")
     page = st.session_state.get("shown_img")
     if not results or page is None:
@@ -793,38 +1537,34 @@ def summary(image_name: str, lang: str) -> None:
     keys = list(results)
     result_id = st.session_state.get("result_id", "")
     st.markdown("### Gemini transcription")
-    st.caption(f"Selected model: {GEMINI_OCR_MODELS[st.session_state['gemini_model']]}. Text regions are processed once; images and advertisements are skipped.")
+    configured_keys = len(gemini_api_keys())
+    st.caption(f"Selected model: {GEMINI_OCR_MODELS[st.session_state['gemini_model']]}. Regions are assigned round-robin across {configured_keys} configured API keys, with failover on errors; image regions are skipped.")
     if st.button("Transcribe All", key=f"transcribe_all_{result_id}", type="primary"):
-        eligible = [(model_key, index, detection) for model_key, result in results.items()
-                    for index, detection in enumerate(result["dets"])
-                    if detection["label"] not in NON_TEXT_CLASSES]
-        progress = st.progress(0, text="Preparing OCR")
-        records = st.session_state.setdefault("region_records", {})
-        completed = 0
-        errors = 0
-        for position, (model_key, index, detection) in enumerate(eligible, 1):
-            record_key = region_record_key(result_id, model_key, index)
-            record = records.get(record_key)
-            if record is None or not record.get("ocr", {}).get("attempted"):
-                bounds = crop_bounds(page, detection["box"])
-                crop = page.crop(bounds) if bounds else None
-                if bounds is not None and crop is not None:
-                    with st.spinner(f"Transcribing region {position} of {len(eligible)}"):
-                        record = ensure_region_ocr(result_id, model_key, index, detection, bounds, crop)
-            if record and record["ocr"].get("status") == "complete":
-                completed += 1
-            elif record and record["ocr"].get("status") == "error":
-                errors += 1
-            progress.progress(position / max(len(eligible), 1), text=f"Processed {position} of {len(eligible)} text regions")
-        progress.empty()
-        st.success(f"Transcription finished: {completed} completed, {errors} errors, {len(eligible)} eligible regions.")
+        if not configured_keys:
+            st.error("No Gemini API keys found. Check numbered key entries in .env.")
+        else:
+            eligible = []
+            for model_key, result in results.items():
+                for index, detection in enumerate(result["dets"]):
+                    if detection["label"] == "image":
+                        continue
+                    bounds = crop_bounds(page, detection["box"])
+                    crop = page.crop(bounds) if bounds else None
+                    if bounds is not None and crop is not None:
+                        eligible.append((model_key, index, detection, bounds, crop))
+            progress = st.progress(0, text=f"Sending regions across {configured_keys} keys")
+            complete, failed, skipped = asyncio.run(transcribe_regions_async(
+                result_id, eligible, GEMINI_OCR_MODELS[st.session_state["gemini_model"]], progress
+            ))
+            progress.empty()
+            st.success(f"OCR batch complete: {complete} newly transcribed, {failed} errors, {skipped} already processed.")
 
     tabs = st.tabs([title_of(key) for key in keys])
     context = (st.session_state.get("sig"), result_id)
     context_key = hashlib.sha1(repr(context).encode("utf-8")).hexdigest()[:12]
     click_events = st.session_state.setdefault("annotation_click_ids", {})
     page_image_b64 = b64_jpeg(page, 85)
-    st.caption("Click a text region to run Gemini OCR once and review its transcription. Images and advertisements are skipped.")
+    st.caption("Click a text region to run Gemini OCR and review its transcription. Image regions, including advertisements, are skipped.")
 
     for tab, key in zip(tabs, keys):
         result = results[key]
@@ -880,19 +1620,9 @@ def summary(image_name: str, lang: str) -> None:
 
             buffer = io.BytesIO()
             annotate_png(page, detections).save(buffer, "PNG")
-            col_png, col_json = st.columns(2)
-            col_png.download_button(
+            st.download_button(
                 "Annotated image (PNG)", buffer.getvalue(), f"{image_name}_{key}.png", "image/png",
                 key=f"dp_{key}",
-            )
-            payload = json.dumps(
-                [{**d, "name_local": display_label(lang, d["label"]), "box": [round(v, 1) for v in d["box"]]}
-                 for d in detections],
-                indent=2,
-                ensure_ascii=False,
-            )
-            col_json.download_button(
-                "Detections (JSON)", payload, f"{image_name}_{key}.json", "application/json", key=f"dj_{key}",
             )
 
     active_dialog = st.session_state.get("active_crop_dialog")
@@ -900,75 +1630,38 @@ def summary(image_name: str, lang: str) -> None:
         show_detection_crop(**active_dialog)
 
     st.markdown("### Full page cutout data")
-    st.caption("Includes coordinates, source and grouped classes, confidence, crop dimensions, and Gemini OCR. Downloading runs OCR once for each eligible region not already processed.")
+    st.caption("Exports the selected/fused layout in the same task JSON schema as the project examples.")
     if st.button("Prepare full JSON export", key="prepare_full_json"):
+        export_model_key = "fusion" if "fusion" in results else keys[0]
+        detections = results[export_model_key]["dets"]
+        eligible = []
+        for index, detection in enumerate(detections):
+            if detection["label"] == "image":
+                continue
+            bounds = crop_bounds(page, detection["box"])
+            crop = page.crop(bounds) if bounds else None
+            if bounds is not None and crop is not None:
+                eligible.append((export_model_key, index, detection, bounds, crop))
+        progress = st.progress(0, text="Preparing task JSON")
+        if eligible:
+            asyncio.run(transcribe_regions_async(
+                result_id, eligible, GEMINI_OCR_MODELS[st.session_state["gemini_model"]], progress
+            ))
         records = st.session_state.setdefault("region_records", {})
-        eligible = [(model_key, index, detection) for model_key, result in results.items()
-                    for index, detection in enumerate(result["dets"])
-                    if detection["label"] not in NON_TEXT_CLASSES]
-        progress = st.progress(0, text="Preparing OCR and cutout data")
-        for position, (model_key, index, detection) in enumerate(eligible, 1):
-            rec_key = region_record_key(result_id, model_key, index)
-            if rec_key not in records or not records[rec_key].get("ocr", {}).get("attempted"):
-                bounds = crop_bounds(page, detection["box"])
-                crop = page.crop(bounds) if bounds else None
-                if bounds is not None and crop is not None:
-                    ensure_region_ocr(result_id, model_key, index, detection, bounds, crop)
-            progress.progress(position / max(len(eligible), 1), text=f"Preparing region {position} of {len(eligible)}")
-
-        export_models = {}
-        for model_key, result in results.items():
-            exported_regions = []
-            for index, detection in enumerate(result["dets"]):
-                bounds = crop_bounds(page, detection["box"])
-                record = records.get(region_record_key(result_id, model_key, index))
-                if record is None:
-                    x1, y1, x2, y2 = bounds or (0, 0, 0, 0)
-                    crop_size = {"width_px": max(0, x2 - x1), "height_px": max(0, y2 - y1), "format": "image/jpeg"}
-                    ocr = {"attempted": False, "status": "skipped", "model": None, "text": None, "error": None}
-                    if detection["label"] in NON_TEXT_CLASSES:
-                        ocr["reason"] = "OCR skipped for image and advertisement regions"
-                    elif bounds is None:
-                        ocr["reason"] = "The detected region has no valid crop bounds"
-                else:
-                    crop_size, ocr = record["crop"], record["ocr"]
-                x1, y1, x2, y2 = bounds or (0, 0, 0, 0)
-                crop_image = page.crop(bounds) if bounds else None
-                crop_data = {**crop_size}
-                if crop_image is not None:
-                    crop_data["image_data_uri"] = f"data:image/jpeg;base64,{b64_jpeg(crop_image, 82)}"
-                exported_regions.append({
-                    "region_id": f"{model_key}-{index + 1}",
-                    "class": detection["label"],
-                    "source_class": detection.get("source_label", detection["label"]),
-                    "class_local": display_label(lang, detection["label"]),
-                    "confidence": float(detection["conf"]),
-                    "box_xyxy_px": [round(float(v), 1) for v in detection["box"]],
-                    "box_xyxy_px_int": [x1, y1, x2, y2],
-                    "box_xywh_normalized": [round(x1 / page.width, 6), round(y1 / page.height, 6),
-                                             round((x2 - x1) / page.width, 6), round((y2 - y1) / page.height, 6)],
-                    "crop": crop_data,
-                    "ocr": ocr,
-                })
-            export_models[model_key] = {
-                "name": title_of(model_key),
-                "elapsed_seconds": result["elapsed"],
-                "regions": exported_regions,
-            }
-        full_export = {
-            "schema_version": 1,
-            "source": {"filename": image_name, "width_px": page.width, "height_px": page.height},
-            "coordinate_system": "pixel xyxy, origin at top-left; normalized xywh is relative to page dimensions",
-            "models": export_models,
+        ocr_texts = {
+            index: (records.get(region_record_key(result_id, export_model_key, index), {})
+                    .get("ocr", {}).get("text", "") or "")
+            for index in range(len(detections))
         }
-        st.session_state["prepared_full_json"] = json.dumps(full_export, indent=2, ensure_ascii=False)
+        task_export = build_task_export(task_id, image_name, source_filename, page, detections, ocr_texts)
+        st.session_state["prepared_full_json"] = json.dumps(task_export, indent=2, ensure_ascii=False)
         progress.empty()
     if st.session_state.get("prepared_full_json"):
         st.download_button("Download full JSON", st.session_state["prepared_full_json"],
-                           f"{image_name}_cutouts.json", "application/json", key="download_full_json")
+                           f"{image_name}.json", "application/json", key="download_full_json")
 
 
-def file_manager_panel() -> tuple[bytes | None, str | None]:
+def file_manager_panel(cfg: dict) -> tuple[bytes | None, str | None]:
     """Keep uploaded pages and their completion flags in this Streamlit session."""
     st.html("""<style>
       .st-key-file_manager_list { position: sticky; top: .75rem; z-index: 5;
@@ -1038,6 +1731,36 @@ def file_manager_panel() -> tuple[bytes | None, str | None]:
             st.session_state.setdefault(done_key, False)
             done_col.checkbox("Done", key=done_key, label_visibility="collapsed", help="Mark this page finished")
 
+    st.markdown("#### Batch export")
+    st.caption("Detect each uploaded page, transcribe its text regions, and export the pages as one JSON array.")
+    keys = gemini_api_keys()
+    current_job_id = st.session_state.get("batch_job_id")
+    with BATCH_JOBS_LOCK:
+        current_job = dict(BATCH_JOBS.get(current_job_id, {})) if current_job_id else {}
+    batch_running = current_job.get("status") in {"queued", "running"}
+    if not cfg.get("models"):
+        st.caption("Enable at least one available layout model in the sidebar first.")
+    elif not keys:
+        st.caption("Configure at least one Gemini API key before starting batch OCR.")
+    if st.button(
+        "Process all files and export JSON",
+        key="process_all_files_batch",
+        type="primary",
+        width="stretch",
+        disabled=batch_running or not items or not cfg.get("models") or not keys,
+    ):
+        batch_files = [{"id": item["id"], "name": item["name"], "data": item["data"]} for item in items]
+        job_id = start_batch_job(
+            batch_files,
+            cfg,
+            GEMINI_OCR_MODELS[st.session_state["gemini_model"]],
+        )
+        st.session_state["batch_job_id"] = job_id
+        current_job_id = job_id
+
+    if current_job_id:
+        batch_job_panel(current_job_id)
+
     selected = next((item for item in items if item["id"] == selected_id), None)
     if selected is None:
         return None, None
@@ -1070,7 +1793,20 @@ def activate_file_workspace(file_id: str | None) -> None:
 def main() -> None:
     for k, v in DEFAULTS.items():
         st.session_state.setdefault(k, v)
+    # Migrate stale selector values once; preserve the user's choice on reruns.
+    if st.session_state.get("gemini_model") not in GEMINI_OCR_MODELS:
+        st.session_state["gemini_model"] = DEFAULTS["gemini_model"]
     st.html(CSS)
+    if "gemini_key_preflight" not in st.session_state:
+        with st.spinner("Checking configured Gemini API keys"):
+            st.session_state["gemini_key_preflight"] = check_gemini_keys()
+    preflight = st.session_state["gemini_key_preflight"]
+    if preflight and any(row.get("status") != "available" for row in preflight):
+        with st.expander("Gemini API key event log", expanded=True):
+            st.dataframe(preflight, hide_index=True, width="stretch")
+    elif preflight:
+        with st.expander("Gemini API key event log"):
+            st.dataframe(preflight, hide_index=True, width="stretch")
     st.html('<div class="hero"><h1>IndicDLP Live Layout Studio</h1>'
             '<p>Upload pages in the file manager, then analyse each page with layout detection and OCR.</p></div>')
     cfg = sidebar()
@@ -1078,7 +1814,7 @@ def main() -> None:
 
     workspace_col, manager_col = st.columns([3.5, 1.2], gap="large")
     with manager_col:
-        selected_file_data, selected_file_name = file_manager_panel()
+        selected_file_data, selected_file_name = file_manager_panel(cfg)
 
     with workspace_col:
         examples = list_examples()
@@ -1143,6 +1879,10 @@ def main() -> None:
             st.divider()
             analyse(image, cfg, lang)
         if st.session_state.get("sig") == sig:
-            summary(name, lang)
+            manager_items = st.session_state.get("file_manager_items", [])
+            selected_file_id = st.session_state.get("selected_manager_file_id") if src == "File manager" else None
+            task_id = next((i for i, item in enumerate(manager_items, 1) if item["id"] == selected_file_id), 1)
+            summary(name, lang, task_id, selected_file_name if src == "File manager" else None)
 
-main()
+if __name__ == "__main__":
+    main()
